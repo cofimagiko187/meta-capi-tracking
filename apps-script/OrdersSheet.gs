@@ -20,12 +20,12 @@ function doPost(e) {
   try {
     const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET);
     const last = sheet.getLastRow();
-    const phone = normalize(data.phone);
+    const phone = normalizePhone(data.phone);
 
     // Identity resolution: the same phone number = the same customer.
     let returning = false;
     if (last > 1 && phone) {
-      returning = sheet.getRange(2, COL.phone, last - 1, 1).getValues().some((r) => normalize(r[0]) === phone);
+      returning = sheet.getRange(2, COL.phone, last - 1, 1).getValues().some((r) => normalizePhone(r[0]) === phone);
     }
     let source = data.source || "Unknown";
     if (returning && source === "Unknown") source = "Returning customer";
@@ -55,9 +55,14 @@ function setStatus(data) {
   return json({ ok: false, error: "order not found" });
 }
 
-function normalize(phone) {
-  let d = String(phone || "").replace(/[^0-9]/g, "");
-  if (d.startsWith("381")) d = "0" + d.slice(3);
+// Same algorithm as src/phone.ts (checked by test/apps-script.test.ts): E.164 digits, e.g. 381601234567.
+function normalizePhone(phone) {
+  const cc = "381";
+  let d = String(phone == null ? "" : phone).replace(/[^0-9]/g, "");
+  if (d.startsWith("00")) d = d.slice(2);
+  if (d.startsWith(cc + "0")) return cc + d.slice(cc.length + 1);
+  if (d.startsWith(cc)) return d;
+  if (d.startsWith("0")) return cc + d.slice(1);
   return d;
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildOrderRow, deliveryOutcome, notifyTelegram, orderMessage, sendToSheet } from "../src/orders";
+import { buildOrderRow, deliveryOutcome, notifyTelegram, orderMessage, sendToSheet } from "../src/orders.js";
 
 const now = 10_000_000_000;
 const row = buildOrderRow({

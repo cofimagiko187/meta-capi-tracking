@@ -1,7 +1,7 @@
 // Telegram webhook handler: a click on "Shipped / Delivered / Cancelled" updates the order
 // row in the sheet and appends a status line to the original message.
-import { sendToSheet, type Result } from "./orders";
-import { parseStatusCallback, STATUSES, statusKeyboard, tg, withStatusLine } from "./telegram";
+import { sendToSheet, type Result } from "./orders.js";
+import { parseStatusCallback, STATUSES, statusKeyboard, tg, withStatusLine } from "./telegram.js";
 
 export type Deps = {
   env: Record<string, string | undefined>;

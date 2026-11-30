@@ -1,125 +1,165 @@
 # meta-capi-tracking
 
-End-to-end order and ad measurement pipeline: Meta Pixel + Conversions API, first-party ad attribution, a Google Sheets order table as a lightweight customer store, and a Telegram bot that closes the loop with delivery status. Extracted from a real production setup: the online shop of a family herbal pharmacy in Serbia, with cash-on-delivery orders and paid traffic from Meta.
+Order and ad measurement for a small cash-on-delivery shop. It covers:
 
-It answers four questions:
+- Meta Pixel and the Conversions API (CAPI), with consent and deduplication;
+- first-party ad attribution;
+- a Google Sheets order table;
+- a Telegram bot that records delivery status.
 
-1. **Which ad, ad set and landing page brought each order?** First-party attribution is stored with the order, independent of Meta's reporting.
-2. **Can Meta still optimise for purchases on a health site?** Meta restricts tracking on health and wellness sites. Here, no product or condition names reach Meta.
-3. **What about buyers with ad blockers?** A server-side Purchase is sent with hashed customer data and deduplicated against the browser event.
-4. **Which ads bring orders that are actually paid?** With cash on delivery, a submitted order is not revenue. The shop marks each parcel shipped, delivered or cancelled with one tap in Telegram, and that status lands on the same row as the ad.
+It is based on tracking code I wrote for a family-run herbal shop in Serbia.
 
-## Architecture
+- TypeScript, no runtime dependencies.
+- Two entry points: `meta-capi-tracking` (server) and `meta-capi-tracking/browser` (no Node built-ins).
+- 100 unit tests (Vitest).
+- The examples are checked with a production build on Next.js 15.5.
+
+## Data flow
 
 ```
-Browser
- ├─ AttributionTracker   touchFromUrl() → localStorage   (last non-direct touch, 30-day window)
- ├─ Consent banner       Pixel script loads only after consent
- └─ Meta Pixel           PageView, ViewContent, AddToCart, InitiateCheckout, Purchase (event_id = purchase-<orderId>)
+Browser  (meta-capi-tracking/browser)
+ ├─ rememberTouch()     landing UTM tags, landing path, referrer host, click-ID flags
+ │                      → localStorage, only after consent
+ ├─ consent             setConsent("yes" | "no"); nothing else is stored before "yes"
+ ├─ loadPixel()         Pixel injected only after consent; disablePushState + autoConfig off before init
+ ├─ trackPageView()     one PageView per route, only on allow-listed paths
+ └─ submitOrder()       POST /api/order { customer, items, touch, meta }
+                        then trackPurchase(orderId) with event_id "purchase-<orderId>"
         │
-        │ POST /api/order { customer, items, touch, meta: { consent, fbp, fbc, url } }
         ▼
-Order route (server)          prices recalculated on the server; browser totals never trusted
- ├─ Order table (Sheets)      buildOrderRow(): products, amount, source, "campaign · ad set · ad · landing", phone
- │                            Apps Script: identity by phone → New / Returning customer
- ├─ Telegram group            orderMessage() + buttons [📦 Shipped] [✅ Delivered] [❌ Cancelled]
- └─ Meta Conversions API      buildPurchaseEvent(), only with consent, same event_id → deduplicated
-        ▲
-        │ button click
-Telegram webhook (/api/telegram)
- └─ handleStatusUpdate()      verify secret + chat → set Status on the order row → edit the message
+Server  (meta-capi-tracking)
+ /api/order
+ ├─ parseOrderRequest() validate input; prices from the server catalog only
+ ├─ sendToSheet()       order row → Apps Script web app (apps-script/OrdersSheet.gs)
+ ├─ notifyTelegram()    alert with buttons [📦 Shipped] [✅ Delivered] [❌ Cancelled]
+ └─ sendEvents()        CAPI Purchase, only if meta.consent === true, same event_id
+ /api/telegram
+ └─ handleStatusUpdate() secret + chat check → status written to the order row → message edited
 ```
 
-### Order lifecycle
+## What each part does
 
-| Step | Who | What happens | Where it is recorded |
-|---|---|---|---|
-| Ad click | visitor | UTM tags + landing page stored in the browser | localStorage |
-| Order | visitor | Order sent with the stored touch | Sheet row: source + ad, status **New**; Telegram alert; Meta Purchase |
-| Shipped | shop | Taps 📦 under the alert | Status **Shipped**, message shows who and when |
-| Delivered / Cancelled | shop | Taps ✅ or ❌ when the courier reports back | Status **Delivered** or **Cancelled** |
+### Consent (`consent.ts`, `pixel.ts`, `attribution-store.ts`)
+- **Before consent**, the only thing written to storage is the visitor's choice itself.
+- **`rememberTouch()`** keeps the landing touch in memory. It writes it to storage only if the visitor accepts on that page.
+- **`loadPixel()` and `track()`** do nothing without consent.
+- **`loadPixel()`** sets `fbq.disablePushState = true` and `fbq("set", "autoConfig", false, id)` before `init`, so the Pixel sends no automatic events: no PageView of its own on client-side navigation, which would bypass the path allow-list, and no automatic button-click events. Tests check this setup order.
+- **`trackPageView(pathname)`** sends PageView through `track()`, at most once per route in a row, so effects that run twice (React strict mode) do not duplicate it. The Next.js example calls it on every `usePathname()` change.
+- **`readTouch()`** returns `null` without consent.
+- **Direct visits** never overwrite a stored ad touch.
 
-**Delivery policy:** the order is accepted if at least one configured channel (sheet or Telegram) received it. If every configured channel fails, the customer sees an error with the shop's phone number instead of losing the order silently (`deliveryOutcome`).
+### Path allow-list (`privacy.ts`)
+- **Matching:** a path is allowed only if it exactly matches an entry in `exact`, or fully matches a pattern in `patterns`. There is no prefix matching.
+- **Default policy:** `/`, `/products`, `/cart`, `/order-received`, `/about`, `/contact`, plus `/offer/k<1-3 digits>`.
+- **`safeSourceUrl()`** sends Meta only the origin and an allowed path. Query strings and fragments are dropped, and any other path becomes `/cart`.
+- **`neutralId(slug)`** turns a product slug into a stable hash, so Meta's `content_ids` never contain the slug.
 
-### Metrics this enables
+### Conversions API (`capi.ts`, `phone.ts`)
+- **`buildPurchaseEvent()`** hashes with SHA-256:
+  - phone (`ph`), email (`em`), first and last name (`fn`, `ln`), city (`ct`), ZIP (`zp`) and country;
+  - `external_id`, which is the hashed phone.
 
-Because the ad and the final status sit on the same row, these come straight from the sheet. Spend per ad comes from an Ads Manager export:
+  It also sends the client IP, user agent, `fbp` and `fbc`. A test checks that no raw personal value appears in the event.
+- **`normalizePhone()`** turns every format below into `381601234567`. The Apps Script uses the same algorithm, and a test runs both on the same cases.
 
-| Metric | Sheet formula (columns G = Ad, I = Status, D = Amount) |
+  | Input | Output |
+  |---|---|
+  | `060 123 4567` | `381601234567` |
+  | `+381 60 123 4567` | `381601234567` |
+  | `00381 60 123 4567` | `381601234567` |
+  | `+381 (0)60 123 4567` | `381601234567` |
+
+- **`clientIp()`** uses Netlify's `x-nf-client-connection-ip` header when present, otherwise the first `x-forwarded-for` address.
+- **`sendEvents()`:**
+  - returns `"off"` without a pixel ID or token, so Meta is never called;
+  - stops waiting after 8 s (`timeoutMs`);
+  - logs HTTP status, Meta's error message and `fbtrace_id`, never the access token;
+  - adds `test_event_code` only when `META_TEST_EVENT_CODE` is set.
+
+### Order input validation (`validate.ts`)
+`parseOrderRequest(body, catalog)` returns either `{ ok: true, value }` or `{ ok: false, field, error }`.
+
+| Input | Rule |
 |---|---|
-| Orders per ad | `=COUNTIFS(G:G, "*ad: friend-water-v1*")` |
-| Pickup rate per ad | `=COUNTIFS(G:G,"*ad: friend-water-v1*", I:I,"Delivered") / COUNTIFS(G:G,"*ad: friend-water-v1*", I:I,"<>New")` |
-| Paid revenue per ad | `=SUMIFS(D:D, G:G,"*ad: friend-water-v1*", I:I,"Delivered")` |
-| Cost per paid order | ad spend ÷ delivered orders for that ad |
-| Returning-customer share | `=COUNTIF(H:H,"Returning") / COUNTA(H2:H)` |
+| Name | required, 2–100 characters |
+| Phone | required, digits and `+ ( ) / . -` only, 9–15 digits after normalisation |
+| Email (optional) | must have a valid format |
+| ZIP (optional) | 5 digits |
+| Items | 1–20 lines, known slugs only, whole quantities 1–99; duplicates are merged and capped at 99 |
+| Prices | taken from the catalog only; price fields sent by the browser are ignored |
+| Attribution touch | optional; unknown fields are dropped, strings capped at 200 characters; a touch older than 31 days, dated in the future or malformed becomes `null` and never rejects the order |
+| `meta.consent` | only the boolean `true` counts as consent |
+| `fbp` / `fbc` | kept only if they match the `fb.<n>.<n>.<id>` format |
 
-## Event schema
+### Order pipeline (`orders.ts`, `telegram.ts`, `status-webhook.ts`, `apps-script/OrdersSheet.gs`)
+- **`buildOrderRow()`** adds the attribution channel and an ad label to each order: `campaign: … · ad set: … · ad: … · landing: …`.
+- **`deliveryOutcome()`** decides what happens after sending:
+  - if at least one configured channel (sheet or Telegram) received the order, it is accepted;
+  - if nothing is configured, the order is only logged;
+  - if every configured channel failed, the route returns an error.
+- **The Telegram webhook:**
+  - requires `TELEGRAM_WEBHOOK_SECRET` and the configured chat ID;
+  - accepts only the three status buttons;
+  - writes the new status to the sheet and replaces the status line in the message.
+- **The Apps Script:**
+  - appends orders and marks a customer as returning when the normalised phone already exists;
+  - sets the status of an order by its ID.
 
-| Event | Pixel | CAPI | Parameters | event_id |
-|---|:-:|:-:|---|---|
-| PageView | ✓ | | none | none |
-| ViewContent | ✓ | | `content_ids`, `content_type`, `value`, `currency` | none |
-| AddToCart | ✓ | | same, × quantity | none |
-| InitiateCheckout | ✓ | | `value`, `currency`, `content_ids` | none |
-| **Purchase** | ✓ | ✓ | server total, `content_ids`, `num_items`, `order_id` | `purchase-<orderId>` on both sides |
+  The tests run it in a Node VM against an in-memory sheet stub.
 
-## Design decisions
+### Metrics (`metrics.ts`)
+`adMetrics(rows)` groups order rows by ad and returns:
 
-**Neutral content IDs.** `neutralId("bladder-kit")` returns a stable hash such as `n1x9k2p`. Meta can build catalog-level audiences, but it never sees a product or condition name. On a health site those names trigger the restricted "Core setup".
+| Field | Meaning |
+|---|---|
+| `orders` | number of orders |
+| `delivered` | orders with status Delivered |
+| `cancelled` | orders with status Cancelled |
+| `open` | New or Shipped orders |
+| `paidRevenue` | total of Delivered orders |
+| `pickupRate` | `Delivered / (Delivered + Cancelled)`; open orders are excluded, and the value is `null` until one order is resolved |
 
-**URL allow-list.** The Pixel fires only on pages whose path carries no health terms (`pixelAllowed`). `event_source_url` is sent without query parameters (`safeSourceUrl`).
+`costPerPaidOrder(spend, metrics)` = spend ÷ delivered orders.
 
-**Hashed matching keys.** CAPI sends SHA-256 hashes of phone (normalised to E.164), email, first and last name, city, ZIP and country. It also sends `external_id` (the hashed phone), client IP, user agent, `fbp` and `fbc`. These improve Event Match Quality without exposing raw personal data. A test asserts that no raw value appears in the payload.
+## About `test_event_code`
 
-**Correct client IP behind a CDN.** On Netlify, `x-forwarded-for` can hold a proxy address, so `clientIp()` prefers `x-nf-client-connection-ip`.
+When `META_TEST_EVENT_CODE` is set, server events include `test_event_code` and appear in Events Manager → Test events. Meta's documentation ([Using the Conversions API](https://developers.facebook.com/docs/marketing-api/conversions-api/using-the-api/)) says:
 
-**First-party attribution for cash on delivery.** With cash on delivery, the real conversion is a *paid* parcel, not a submitted form. Every order row stores the ad that brought the customer, and the shop later sets the delivery status on the same row. Together they give the true cost per paid order and the pickup rate per ad. Meta's reporting cannot show either. Ads use this URL parameter template:
+> "Events sent with `test_event_code` are not dropped. They flow into Events Manager and are used for targeting and ads measurement purposes."
 
-```
-utm_source={{site_source_name}}&utm_medium=paid_social&utm_campaign={{campaign.name}}&utm_term={{adset.name}}&utm_content={{ad.name}}
-```
+> "The `test_event_code` field should be used only for testing. You need to remove it when sending your production payload."
 
-**Safe local development.** `sendEvents()` returns `"off"` when the token or pixel ID is missing, so local and test runs never send data to Meta. `META_TEST_EVENT_CODE` adds `test_event_code` for Events Manager → Test events. Remove it after testing: while it is set, real events land in Test events and do not count for optimisation.
-
-## Project layout
-
-```
-src/
-  attribution.ts     touchFromUrl, hasSignal, channelFor, adLabel
-  privacy.ts         neutralId, pixelAllowed, safeSourceUrl
-  capi.ts            buildPurchaseEvent, normalizePhone, sha256, clientIp, sendEvents
-  capi-ids.ts        purchaseEventId (shared by browser and server)
-  pixel.ts           consent-aware track() and trackPurchase() for the browser
-  orders.ts          buildOrderRow, orderMessage, sendToSheet, notifyTelegram, deliveryOutcome
-  telegram.ts        status buttons, callback parsing, message status line
-  status-webhook.ts  handleStatusUpdate (secret + chat check, sheet update, message edit)
-apps-script/
-  OrdersSheet.gs     Google Sheets web app: append orders, detect returning customers, set status
-test/                37 unit tests (Vitest); every network call is mocked
-examples/nextjs/     /api/order and /api/telegram routes, attribution component
-```
-
-## Run
+## Usage
 
 ```bash
 npm install
-npm test          # 37 tests
+npm test           # 100 tests
 npm run typecheck
+npm run build      # dist/ with .js + .d.ts
 ```
 
-## QA checklist used in production
+```ts
+// server code (route handlers)
+import { parseOrderRequest, buildPurchaseEvent, sendEvents } from "meta-capi-tracking";
+// client components
+import { rememberTouch, setConsent, loadPixel, trackPurchase } from "meta-capi-tracking/browser";
+```
 
-1. Run an isolated local copy with every outbound integration disabled through empty env variables. Post a test order with a UTM touch and check the stored row.
-2. In Events Manager → Test events: set `META_TEST_EVENT_CODE`, place one order, and confirm a single Purchase from both Browser and Server. Then remove the variable.
-3. Check Event Match Quality after the first real orders.
-4. Delete test rows from the order table.
+`examples/nextjs/` contains:
+- the `/api/order` and `/api/telegram` routes;
+- the `AttributionTracker` and `ConsentBanner` components (consent, Pixel loading, one PageView per route);
+- `submitOrder()`.
 
-## Known gaps / next steps
+**Verified:** the examples were copied into a Next.js 15.5 app with the packed package (`npm pack`), built with `next build`, and called with `next start`. Valid orders were accepted with server-side prices. Unknown products and invalid JSON returned 400. The Telegram route without the secret returned 401.
 
-- Visitors who decline cookies are invisible in the funnel. Next step: cookieless, aggregate analytics for funnel counts.
-- Funnel events before Purchase are browser-only. Next step: CAPI for InitiateCheckout with a shared event_id, for consented visitors only.
-- Status changes are not logged with a timestamp history, only the latest status is kept. Next step: an append-only status log for time-to-delivery analysis.
-- Delivery status is not sent back to Meta. Next step: offline or CRM events for delivered orders, once volume allows.
+Environment variables are listed in `.env.example`.
+
+## Not included
+
+- **Funnel events other than Purchase** are sent from the browser only, not through CAPI.
+- **Status history** is not kept: the order row holds only the latest status.
+- **Delivery status** is not sent to Meta.
+- **The Apps Script** was tested only in a local VM with a sheet stub, not in a deployed Google Apps Script project.
 
 ---
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { adLabel, channelFor, hasSignal, touchFromUrl, ATTRIBUTION_WINDOW_MS } from "../src/attribution";
+import { adLabel, channelFor, hasSignal, touchFromUrl, ATTRIBUTION_WINDOW_MS } from "../src/attribution.js";
 
 const AD_URL =
   "https://shop.example/story/sleep?utm_source=fb&utm_medium=paid_social&utm_campaign=Sales-test&utm_term=Broad-45plus&utm_content=friend-water-v1&fbclid=abc";

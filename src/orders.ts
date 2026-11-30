@@ -1,8 +1,8 @@
 // Order pipeline: one order fans out to the order table, a Telegram alert and Meta CAPI.
 // The order table is the first-party source of truth: it joins the ad that brought the
 // customer with the delivery status set later from Telegram.
-import { adLabel, channelFor, type Touch } from "./attribution";
-import { escapeHtml, statusKeyboard, tg } from "./telegram";
+import { adLabel, channelFor, type Touch } from "./attribution.js";
+import { escapeHtml, statusKeyboard, tg } from "./telegram.js";
 
 export type Result = "ok" | "off" | "fail";
 

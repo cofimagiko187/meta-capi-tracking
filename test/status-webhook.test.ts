@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { handleStatusUpdate } from "../src/status-webhook";
-import { parseStatusCallback, withStatusLine } from "../src/telegram";
+import { handleStatusUpdate } from "../src/status-webhook.js";
+import { parseStatusCallback, withStatusLine } from "../src/telegram.js";
 
 const env = { TELEGRAM_WEBHOOK_SECRET: "sec", TELEGRAM_CHAT_ID: "-100" };
 const click = (data: string, chatId = -100) => ({

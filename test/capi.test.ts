@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildPurchaseEvent, clientIp, normalizePhone, purchaseEventId, sendEvents, sha256 } from "../src/capi";
+import { buildPurchaseEvent, clientIp, purchaseEventId, sendEvents, sha256 } from "../src/capi.js";
 
 const order = {
   orderId: "N123",
@@ -10,14 +10,6 @@ const order = {
   ctx: { ip: "1.2.3.4", userAgent: "UA", fbp: "fb.1.1.1", pageUrl: "https://shop.example/cart?x=1" },
   now: 1_700_000_000_000,
 };
-
-describe("normalizePhone", () => {
-  it.each([
-    ["060 123 4567", "381601234567"],
-    ["+381 60 123 4567", "381601234567"],
-    ["00381601234567", "381601234567"],
-  ])("%s -> %s", (input, out) => expect(normalizePhone(input)).toBe(out));
-});
 
 describe("buildPurchaseEvent", () => {
   const e = buildPurchaseEvent(order);
@@ -58,18 +50,51 @@ describe("clientIp", () => {
 });
 
 describe("sendEvents", () => {
+  const env = { NEXT_PUBLIC_META_PIXEL_ID: "1", META_CAPI_TOKEN: "secret-token" };
+  const asFetch = (f: unknown) => f as typeof fetch;
+
   it("does nothing when not configured", async () => {
     const f = vi.fn();
-    expect(await sendEvents([{}], {}, f as unknown as typeof fetch)).toBe("off");
+    expect(await sendEvents([{}], { env: {}, fetchImpl: asFetch(f) })).toBe("off");
     expect(f).not.toHaveBeenCalled();
   });
 
-  it("adds test_event_code only when set", async () => {
+  it("adds test_event_code only when META_TEST_EVENT_CODE is set", async () => {
     const f = vi.fn().mockResolvedValue({ ok: true });
-    const env = { NEXT_PUBLIC_META_PIXEL_ID: "1", META_CAPI_TOKEN: "t" };
-    await sendEvents([{}], env, f as unknown as typeof fetch);
+    await sendEvents([{}], { env, fetchImpl: asFetch(f) });
     expect(JSON.parse(f.mock.calls[0][1].body).test_event_code).toBeUndefined();
-    await sendEvents([{}], { ...env, META_TEST_EVENT_CODE: "TEST123" }, f as unknown as typeof fetch);
+    await sendEvents([{}], { env: { ...env, META_TEST_EVENT_CODE: "TEST123" }, fetchImpl: asFetch(f) });
     expect(JSON.parse(f.mock.calls[1][1].body).test_event_code).toBe("TEST123");
+  });
+
+  it("passes an abort signal (timeout) to fetch", async () => {
+    const f = vi.fn().mockResolvedValue({ ok: true });
+    await sendEvents([{}], { env, fetchImpl: asFetch(f), timeoutMs: 1234 });
+    expect(f.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("returns fail on timeout and logs the reason", async () => {
+    const log = vi.fn();
+    const f = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason))),
+    );
+    expect(await sendEvents([{}], { env, fetchImpl: asFetch(f), timeoutMs: 20, log })).toBe("fail");
+    expect(log).toHaveBeenCalledWith("[capi] request failed", expect.objectContaining({ reason: "timeout" }));
+  });
+
+  it("logs Meta's error without the access token", async () => {
+    const log = vi.fn();
+    const f = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: { message: "Invalid parameter", fbtrace_id: "ABC" } }),
+    });
+    expect(await sendEvents([{}], { env, fetchImpl: asFetch(f), log })).toBe("fail");
+    expect(log).toHaveBeenCalledWith(
+      "[capi] Meta rejected events",
+      expect.objectContaining({ status: 400, error: "Invalid parameter", fbtrace_id: "ABC" }),
+    );
+    expect(JSON.stringify(log.mock.calls)).not.toContain("secret-token");
   });
 });
