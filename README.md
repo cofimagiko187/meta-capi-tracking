@@ -1,12 +1,13 @@
 # meta-capi-tracking
 
-Privacy-aware Meta Pixel + Conversions API tracking with first-party ad attribution. Extracted from a real production setup: the online shop of a family herbal pharmacy in Serbia, with cash-on-delivery orders and paid traffic from Meta.
+End-to-end order and ad measurement pipeline: Meta Pixel + Conversions API, first-party ad attribution, a Google Sheets order table as a lightweight customer store, and a Telegram bot that closes the loop with delivery status. Extracted from a real production setup: the online shop of a family herbal pharmacy in Serbia, with cash-on-delivery orders and paid traffic from Meta.
 
-It answers three questions:
+It answers four questions:
 
 1. **Which ad, ad set and landing page brought each order?** First-party attribution is stored with the order, independent of Meta's reporting.
 2. **Can Meta still optimise for purchases on a health site?** Meta restricts tracking on health and wellness sites. Here, no product or condition names reach Meta.
 3. **What about buyers with ad blockers?** A server-side Purchase is sent with hashed customer data and deduplicated against the browser event.
+4. **Which ads bring orders that are actually paid?** With cash on delivery, a submitted order is not revenue. The shop marks each parcel shipped, delivered or cancelled with one tap in Telegram, and that status lands on the same row as the ad.
 
 ## Architecture
 
@@ -18,11 +19,39 @@ Browser
         │
         │ POST /api/order { customer, items, touch, meta: { consent, fbp, fbc, url } }
         ▼
-Server route
- ├─ Recalculate prices on the server (never trust browser totals)
- ├─ Save the order row: channel + "campaign · ad set · ad · landing page"
- └─ If consent: buildPurchaseEvent() → Conversions API (same event_id → deduplicated)
+Order route (server)          prices recalculated on the server; browser totals never trusted
+ ├─ Order table (Sheets)      buildOrderRow(): products, amount, source, "campaign · ad set · ad · landing", phone
+ │                            Apps Script: identity by phone → New / Returning customer
+ ├─ Telegram group            orderMessage() + buttons [📦 Shipped] [✅ Delivered] [❌ Cancelled]
+ └─ Meta Conversions API      buildPurchaseEvent(), only with consent, same event_id → deduplicated
+        ▲
+        │ button click
+Telegram webhook (/api/telegram)
+ └─ handleStatusUpdate()      verify secret + chat → set Status on the order row → edit the message
 ```
+
+### Order lifecycle
+
+| Step | Who | What happens | Where it is recorded |
+|---|---|---|---|
+| Ad click | visitor | UTM tags + landing page stored in the browser | localStorage |
+| Order | visitor | Order sent with the stored touch | Sheet row: source + ad, status **New**; Telegram alert; Meta Purchase |
+| Shipped | shop | Taps 📦 under the alert | Status **Shipped**, message shows who and when |
+| Delivered / Cancelled | shop | Taps ✅ or ❌ when the courier reports back | Status **Delivered** or **Cancelled** |
+
+**Delivery policy:** the order is accepted if at least one configured channel (sheet or Telegram) received it. If every configured channel fails, the customer sees an error with the shop's phone number instead of losing the order silently (`deliveryOutcome`).
+
+### Metrics this enables
+
+Because the ad and the final status sit on the same row, these come straight from the sheet. Spend per ad comes from an Ads Manager export:
+
+| Metric | Sheet formula (columns G = Ad, I = Status, D = Amount) |
+|---|---|
+| Orders per ad | `=COUNTIFS(G:G, "*ad: friend-water-v1*")` |
+| Pickup rate per ad | `=COUNTIFS(G:G,"*ad: friend-water-v1*", I:I,"Delivered") / COUNTIFS(G:G,"*ad: friend-water-v1*", I:I,"<>New")` |
+| Paid revenue per ad | `=SUMIFS(D:D, G:G,"*ad: friend-water-v1*", I:I,"Delivered")` |
+| Cost per paid order | ad spend ÷ delivered orders for that ad |
+| Returning-customer share | `=COUNTIF(H:H,"Returning") / COUNTA(H2:H)` |
 
 ## Event schema
 
@@ -56,20 +85,25 @@ utm_source={{site_source_name}}&utm_medium=paid_social&utm_campaign={{campaign.n
 
 ```
 src/
-  attribution.ts   touchFromUrl, hasSignal, channelFor, adLabel
-  privacy.ts       neutralId, pixelAllowed, safeSourceUrl
-  capi.ts          buildPurchaseEvent, normalizePhone, sha256, clientIp, sendEvents
-  capi-ids.ts      purchaseEventId (shared by browser and server)
-  pixel.ts         consent-aware track() and trackPurchase() for the browser
-test/              22 unit tests (Vitest)
-examples/nextjs/   order route and attribution component for a Next.js App Router project
+  attribution.ts     touchFromUrl, hasSignal, channelFor, adLabel
+  privacy.ts         neutralId, pixelAllowed, safeSourceUrl
+  capi.ts            buildPurchaseEvent, normalizePhone, sha256, clientIp, sendEvents
+  capi-ids.ts        purchaseEventId (shared by browser and server)
+  pixel.ts           consent-aware track() and trackPurchase() for the browser
+  orders.ts          buildOrderRow, orderMessage, sendToSheet, notifyTelegram, deliveryOutcome
+  telegram.ts        status buttons, callback parsing, message status line
+  status-webhook.ts  handleStatusUpdate (secret + chat check, sheet update, message edit)
+apps-script/
+  OrdersSheet.gs     Google Sheets web app: append orders, detect returning customers, set status
+test/                37 unit tests (Vitest); every network call is mocked
+examples/nextjs/     /api/order and /api/telegram routes, attribution component
 ```
 
 ## Run
 
 ```bash
 npm install
-npm test          # 22 tests
+npm test          # 37 tests
 npm run typecheck
 ```
 
@@ -84,6 +118,7 @@ npm run typecheck
 
 - Visitors who decline cookies are invisible in the funnel. Next step: cookieless, aggregate analytics for funnel counts.
 - Funnel events before Purchase are browser-only. Next step: CAPI for InitiateCheckout with a shared event_id, for consented visitors only.
+- Status changes are not logged with a timestamp history, only the latest status is kept. Next step: an append-only status log for time-to-delivery analysis.
 - Delivery status is not sent back to Meta. Next step: offline or CRM events for delivered orders, once volume allows.
 
 ---
