@@ -1,0 +1,16 @@
+{
+  "name": "meta-capi-tracking",
+  "version": "1.0.0",
+  "description": "Privacy-aware Meta Pixel + Conversions API tracking with first-party ad attribution, from a real cash-on-delivery shop.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
